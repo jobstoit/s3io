@@ -188,7 +188,7 @@ func WithBucketWriteChunkSize(size int64) BucketOption {
 			s = MinChunkSize
 		}
 
-		b.readChunkSize = s
+		b.writeChunkSize = s
 	}
 }
 
