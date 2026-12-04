@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -44,6 +45,9 @@ type Reader struct {
 	clientOptions []func(*s3.Options)
 	input         *s3.GetObjectInput
 	closed        *atomic.Bool
+	startOnce     sync.Once
+	rdMu          sync.Mutex
+	startErr      error
 }
 
 // NewReader returns a new ObjectReader to do io.Reader opperations on your s3 object
@@ -141,8 +145,12 @@ func (r *Reader) Stat() (fs.FileInfo, error) {
 
 // Close is the io.Close implementation for the ObjectReader
 func (r *Reader) Close() error {
-	if r.closed.CompareAndSwap(false, true) && r.rd != nil {
-		r.rd.CloseWithError(io.EOF)
+	if r.closed.CompareAndSwap(false, true) {
+		r.rdMu.Lock()
+		if r.rd != nil {
+			r.rd.CloseWithError(io.EOF)
+		}
+		r.rdMu.Unlock()
 	}
 
 	return nil
@@ -157,13 +165,24 @@ func (r *Reader) Read(p []byte) (int, error) {
 		return 0, fs.ErrClosed
 	}
 
-	if r.rd == nil {
-		if err := r.preRead(); err != nil {
-			return 0, err
-		}
+	r.startOnce.Do(func() {
+		r.startErr = r.preRead()
+	})
+	if r.startErr != nil {
+		return 0, r.startErr
+	}
+	if r.closed.Load() {
+		return 0, fs.ErrClosed
 	}
 
-	c, err := r.rd.Read(p)
+	r.rdMu.Lock()
+	rd := r.rd
+	r.rdMu.Unlock()
+	if rd == nil {
+		return 0, fs.ErrClosed
+	}
+
+	c, err := rd.Read(p)
 	if err != nil && err == io.ErrClosedPipe {
 		err = fs.ErrClosed
 	}
@@ -175,7 +194,15 @@ func (r *Reader) preRead() error {
 	ctx := r.ctx
 	rd, wr := io.Pipe()
 
+	r.rdMu.Lock()
+	if r.closed.Load() {
+		r.rdMu.Unlock()
+		rd.CloseWithError(io.EOF)
+		wr.CloseWithError(io.EOF)
+		return fs.ErrClosed
+	}
 	r.rd = rd
+	r.rdMu.Unlock()
 
 	stats, err := r.Stat()
 	if err != nil {
@@ -221,7 +248,9 @@ func (r *Reader) getChunk(
 		return
 	}
 
-	cl.Lock()
+	if !cl.Lock() {
+		return
+	}
 	defer cl.Unlock()
 
 	end := min(start+int64(r.chunkSize), contentLen)

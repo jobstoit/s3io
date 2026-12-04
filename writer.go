@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -42,6 +43,8 @@ type Writer struct {
 	wg         sync.WaitGroup
 	parts      []types.CompletedPart
 	closingErr chan error
+	finishOnce sync.Once
+	stopped    atomic.Bool
 }
 
 // NewWriter returns a new ObjectWriter to do io.Writer opperations on your s3 object
@@ -117,10 +120,12 @@ func (w *Writer) writeChunk(ctx context.Context, rd *io.PipeReader, cl *concurre
 
 	select {
 	case <-ctx.Done():
-		cl.Close()
+		w.closeWithErr(ctx, ctx.Err(), rd, cl, uploadID)
 		return
 	default:
-		cl.Lock()
+		if !cl.Lock() {
+			return
+		}
 		defer cl.Unlock()
 
 		by, err := io.ReadAll(io.LimitReader(rd, int64(w.chunkSize)))
@@ -166,29 +171,32 @@ func (w *Writer) writeChunk(ctx context.Context, rd *io.PipeReader, cl *concurre
 }
 
 func (w *Writer) closeWithErr(ctx context.Context, err error, rd *io.PipeReader, cl *concurrencyLock, uploadID *string) {
-	defer close(w.closingErr)
-	defer cl.Close()
+	w.finishOnce.Do(func() {
+		w.stopped.Store(true)
+		cl.Close()
 
-	if err != nil {
-		uid := ""
-		if uploadID != nil {
-			uid = *uploadID
+		if err != nil {
+			uid := ""
+			if uploadID != nil {
+				uid = *uploadID
+			}
+
+			w.logger.DebugContext(
+				ctx,
+				"error uploading",
+				slog.String("upload_id", uid),
+				slog.Any("error", err),
+			)
 		}
 
-		w.logger.DebugContext(
-			ctx,
-			"error uploading",
-			slog.String("upload_id", uid),
-			slog.Any("error", err),
-		)
-	}
+		rd.CloseWithError(err)
+		if uploadID != nil {
+			err = errors.Join(err, w.abortUpload(ctx, uploadID))
+		}
 
-	rd.CloseWithError(err)
-	if uploadID != nil {
-		err = errors.Join(err, w.abortUpload(ctx, uploadID))
-	}
-
-	w.closingErr <- err
+		w.closingErr <- err
+		close(w.closingErr)
+	})
 }
 
 func (w *Writer) putObject(ctx context.Context, by []byte) error {
@@ -295,9 +303,10 @@ func (w *Writer) abortUpload(ctx context.Context, uploadID *string) error {
 }
 
 func (w *Writer) completeUpload(ctx context.Context, uploadID *string) {
-	defer close(w.closingErr)
-
 	w.wg.Wait()
+	if w.stopped.Load() {
+		return
+	}
 
 	w.mux.Lock()
 	defer w.mux.Unlock()
@@ -327,7 +336,10 @@ func (w *Writer) completeUpload(ctx context.Context, uploadID *string) {
 
 	_, err := w.s3.CompleteMultipartUpload(ctx, input, w.clientOptions...)
 
-	w.closingErr <- err
+	w.finishOnce.Do(func() {
+		w.closingErr <- err
+		close(w.closingErr)
+	})
 }
 
 /*

@@ -2,6 +2,7 @@ package s3io
 
 import (
 	"context"
+	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -42,17 +43,31 @@ type BucketApiClient interface {
 }
 
 type concurrencyLock struct {
-	l chan struct{}
+	l    chan struct{}
+	done chan struct{}
+	one  sync.Once
 }
 
 func newConcurrencyLock(size int) *concurrencyLock {
 	return &concurrencyLock{
-		l: make(chan struct{}, size),
+		l:    make(chan struct{}, size),
+		done: make(chan struct{}),
 	}
 }
 
-func (c *concurrencyLock) Lock() {
-	c.l <- struct{}{}
+func (c *concurrencyLock) Lock() bool {
+	select {
+	case <-c.done:
+		return false
+	default:
+	}
+
+	select {
+	case <-c.done:
+		return false
+	case c.l <- struct{}{}:
+		return true
+	}
 }
 
 func (c *concurrencyLock) Unlock() {
@@ -60,7 +75,9 @@ func (c *concurrencyLock) Unlock() {
 }
 
 func (c *concurrencyLock) Close() {
-	close(c.l)
+	c.one.Do(func() {
+		close(c.done)
+	})
 }
 
 func withS3Retries(count int) func(*s3.Options) {
